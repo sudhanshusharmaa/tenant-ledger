@@ -69,6 +69,8 @@ def test_small_deposits_sum_exactly(client, db, firms, headers_a_writer):
         ({"currency": "JPY", "amount": "100.5"}, "too_many_decimals"),
         ({"type": "transfer_in"}, "invalid_type"),
         ({"client_ref": "bad ref!"}, "invalid_client_ref"),
+        ({"client_ref": "C-100\n"}, "invalid_client_ref"),  # "$" alone would accept this
+        ({"amount": "10.00\n"}, "invalid_amount"),
         ({"occurred_at": "2026-02-30"}, "invalid_date"),
         ({"external_id": "x" * 129}, "invalid_external_id"),
     ],

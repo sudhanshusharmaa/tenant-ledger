@@ -32,13 +32,53 @@ It never committed: after each step it gave me the file list and a commit messag
 | It used `float()` to add balances in a test | Replaced with `Decimal` |
 | It tried `git checkout app/ledger.py` to undo a temporary change, which would have deleted uncommitted work (blocked by Claude Code's safety check) | Ran that experiment on a scratch copy instead |
 | Import rows commit one by one, so a crash mid-import leaves the key stuck | Accepted for now; fix noted in NOTES.md (one transaction, SAVEPOINT per row) |
+| Final review: its regexes used `match` + `$`, so `client_ref` `"C-1\n"` was accepted | Switched to `fullmatch`, added tests |
+| Final review: an extreme `known_at` caused a plain-text 500 | 422 `invalid_known_at`, plus a catch-all handler (500 / 503 in the standard error shape) |
+| Final review: audit rows were written but nobody could read them | Added `GET /audit` (reader/writer, own firm only) |
 
 **My own corrections:** I told it never to commit.
-<!-- TODO(me): add, honestly, where you overruled, simplified or fixed its output. Delete this line after. -->
+## Working rules (apply to every step)
+
+SCOPE
+- Build only what the current step asks for. No extra features, layers, abstractions, config options or "future-proofing".
+- Prefer the simplest code that is correct. If two approaches work, pick the one with fewer moving parts.
+
+DECISIONS
+- All business rules are defined in CLAUDE.md. Follow them exactly.
+- If something is not covered there (e.g. a validation rule, an edge case, an error code, who may access what), STOP and ask me. Do not choose a business behaviour yourself.
+- Technical choices that don't change behaviour (naming, helper structure) you may make, but mention them in your summary.
+
+EVIDENCE, NOT ASSUMPTIONS
+- Never state that something works, passes or is safe unless you have just run it and seen the output.
+- Before reporting a step as done: run the FULL test suite (`pytest -q`), not just the new tests, and paste the summary line.
+- If a library behaviour matters (e.g. how pydantic parses Decimal, how sqlite3 handles transactions), verify it with a quick test or the installed version's docs. Don't rely on memory.
+- If a test fails, fix the cause. Never weaken, skip or delete a test to make it pass without asking me.
+
+NO REGRESSIONS
+- Do not change existing behaviour, endpoints, response shapes or tests unless the step requires it. If it does, say exactly what changed and why.
+- Every step must leave all previously passing tests passing.
+
+DEPENDENCIES
+- Use current stable releases, pinned with `==` in requirements.txt. Only add a dependency if the stdlib can't reasonably do the job.
+- After installing or changing dependencies, run `pip-audit -r requirements.txt` and show the result. If anything is flagged, tell me before continuing.
+
+CODE STANDARDS
+- Python 3.11+, type hints on all functions, PEP 8 (run `ruff check .` and fix the findings).
+- Parameterised SQL only; never build SQL with f-strings or string concatenation from input.
+- No secrets or raw API keys in code or logs; only hashes are stored.
+- Clear names, small functions, comments only where the "why" isn't obvious.
+- Handle errors explicitly; never use a bare `except:` or silently swallow an exception.
+
+REPORTING (end of every step)
+1. What changed (files, briefly)
+2. Any decision I need to know about, or any question for me
+3. The `pytest -q` summary line and, if dependencies changed, the `pip-audit` result
+4. The commit message you used
+
 
 ## How I checked its work
-- **171 pytest tests**: money edge cases, tenant isolation, idempotency, reversals, as-of and
-  known-at balances, summaries, transfers, role checks, concurrency.
+- **185 pytest tests**: money edge cases, tenant isolation, idempotency, reversals, as-of and
+  known-at balances, summaries, transfers, audit, role checks, error shape, concurrency.
 - **The concurrency test catches the race:** with the write lock removed, more than 5 of the 10
   parallel withdrawals succeed and the test fails. With the lock, it passed 30 of 30 runs.
 - **Queries use the index**: `EXPLAIN QUERY PLAN` for balance and summary.
