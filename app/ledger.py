@@ -21,6 +21,7 @@ CLIENT_REF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_EXTERNAL_ID_LENGTH = 128
 MAX_IMPORT_ROWS = 1000
+MAX_REASON_LENGTH = 500
 
 # The sign of a stored amount comes from its type, never from the input.
 SIGN_BY_TYPE = {"deposit": 1, "transfer_in": 1, "withdrawal": -1, "fee": -1, "transfer_out": -1}
@@ -53,6 +54,24 @@ class DuplicateTransaction(ApiError):
             409, "duplicate", {"external_id": external_id, "transaction_id": existing_id}
         )
         self.existing_id = existing_id
+
+
+class NotFound(ApiError):
+    """Same response whether the row does not exist or belongs to another firm,
+    so a caller cannot learn that another firm's id or client_ref exists."""
+
+    def __init__(self, entity: str) -> None:
+        super().__init__(404, "not_found", f"{entity} not found")
+
+
+class CannotReverseReversal(ApiError):
+    def __init__(self) -> None:
+        super().__init__(422, "cannot_reverse_reversal", "a reversal cannot itself be reversed")
+
+
+class AlreadyReversed(ApiError):
+    def __init__(self, reversal_id: int | None) -> None:
+        super().__init__(409, "already_reversed", {"reversed_by": reversal_id})
 
 
 class TooManyRows(ApiError):
@@ -271,12 +290,109 @@ def record_transaction(
     return get_transaction(conn, auth.firm_id, txn_id)
 
 
+# Every transaction read goes through this: adds client_ref and, if the row has been
+# reversed, the id of the reversal (reversed_by). Callers add the firm_id filter.
+TRANSACTION_SELECT = (
+    "SELECT t.*, c.client_ref, r.id AS reversed_by FROM transactions t"
+    " JOIN clients c ON c.id = t.client_id"
+    " LEFT JOIN transactions r ON r.reverses_id = t.id AND r.firm_id = t.firm_id"
+)
+
+
 def get_transaction(conn: sqlite3.Connection, firm_id: int, txn_id: int) -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT t.*, c.client_ref FROM transactions t JOIN clients c ON c.id = t.client_id"
-        " WHERE t.firm_id = ? AND t.id = ?",
-        (firm_id, txn_id),
+        f"{TRANSACTION_SELECT} WHERE t.firm_id = ? AND t.id = ?", (firm_id, txn_id)
     ).fetchone()
+
+
+def list_client_transactions(
+    conn: sqlite3.Connection, firm_id: int, client_ref: str
+) -> list[sqlite3.Row]:
+    client = conn.execute(
+        "SELECT id FROM clients WHERE firm_id = ? AND client_ref = ?", (firm_id, client_ref)
+    ).fetchone()
+    if client is None:
+        raise NotFound("client")
+    return conn.execute(
+        f"{TRANSACTION_SELECT} WHERE t.firm_id = ? AND t.client_id = ?"
+        " ORDER BY t.occurred_at, t.id",
+        (firm_id, client["id"]),
+    ).fetchall()
+
+
+def _validate_reason(reason: object) -> str:
+    if _is_missing(reason):
+        raise ValidationFailed(["missing_field:reason"])
+    if not isinstance(reason, str) or len(reason) > MAX_REASON_LENGTH:
+        raise ValidationFailed(["invalid_reason"])
+    return reason.strip()
+
+
+def _find_reversal_of(conn: sqlite3.Connection, firm_id: int, txn_id: int) -> int | None:
+    row = conn.execute(
+        "SELECT id FROM transactions WHERE firm_id = ? AND reverses_id = ?", (firm_id, txn_id)
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def _insert_reversal(
+    conn: sqlite3.Connection, auth: AuthContext, original: sqlite3.Row, reason: str
+) -> int:
+    try:
+        return conn.execute(
+            "INSERT INTO transactions (firm_id, client_id, type, amount_minor, currency,"
+            " occurred_at, recorded_at, reverses_id, reason, created_by)"
+            " VALUES (?, ?, 'reversal', ?, ?, ?, ?, ?, ?, ?)",
+            (
+                auth.firm_id, original["client_id"], -original["amount_minor"],
+                original["currency"], original["occurred_at"], utc_now_iso(), original["id"],
+                reason, auth.actor,
+            ),
+        ).lastrowid
+    except sqlite3.IntegrityError as exc:
+        # Final guard: UNIQUE(reverses_id) holds even if the check before it were bypassed.
+        if "transactions.reverses_id" in str(exc):
+            raise AlreadyReversed(None) from exc
+        raise
+
+
+def reverse_transaction(
+    conn: sqlite3.Connection, auth: AuthContext, txn_id: int, reason: object
+) -> sqlite3.Row:
+    """Correct a transaction by appending its opposite; the original row is never changed.
+
+    The reversal keeps the original's occurred_at, so balances as of past dates are corrected
+    too, while recorded_at shows when the correction was made.
+    """
+    reason = _validate_reason(reason)
+    with write_transaction(conn):
+        original = conn.execute(
+            "SELECT t.*, c.client_ref FROM transactions t JOIN clients c ON c.id = t.client_id"
+            " WHERE t.firm_id = ? AND t.id = ?",
+            (auth.firm_id, txn_id),
+        ).fetchone()
+        if original is None:
+            raise NotFound("transaction")
+        if original["type"] == "reversal":
+            raise CannotReverseReversal()
+        existing_reversal_id = _find_reversal_of(conn, auth.firm_id, txn_id)
+        if existing_reversal_id is not None:
+            raise AlreadyReversed(existing_reversal_id)
+
+        signed = -original["amount_minor"]
+        if signed < 0:  # reversing an inflow takes money out
+            balance = current_balance_minor(
+                conn, auth.firm_id, original["client_id"], original["currency"]
+            )
+            if balance + signed < 0:
+                raise InsufficientFunds()
+
+        reversal_id = _insert_reversal(conn, auth, original, reason)
+        write_audit(conn, auth, "transaction.reverse", "transaction", reversal_id, {
+            "reverses_id": txn_id, "reason": reason, "client_ref": original["client_ref"],
+            "amount_minor": signed, "currency": original["currency"],
+        })
+    return get_transaction(conn, auth.firm_id, reversal_id)
 
 
 def import_request_hash(rows: list) -> str:

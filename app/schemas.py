@@ -30,6 +30,7 @@ class TransactionOut(BaseModel):
     reason: str | None
     possible_duplicate: bool
     created_by: str
+    reversed_by: int | None  # id of the reversal, if this transaction has been reversed
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "TransactionOut":
@@ -47,4 +48,16 @@ class TransactionOut(BaseModel):
             reason=row["reason"],
             possible_duplicate=bool(row["possible_duplicate"]),
             created_by=row["created_by"],
+            reversed_by=row["reversed_by"],
         )
+
+
+class ReverseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = None  # required; ledger reports missing_field:reason if absent/blank
+
+
+class ClientTransactionsOut(BaseModel):
+    client_ref: str
+    transactions: list[TransactionOut]

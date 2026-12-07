@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import Annotated, Any
 
-from fastapi import Body, Depends, FastAPI, Header, Request
+from fastapi import Body, Depends, FastAPI, Header, Path, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -15,11 +15,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.auth import AuthContext, get_auth, require_role
 from app.db import get_db, get_db_path, init_db
 from app.errors import ApiError
-from app.ledger import import_rows, record_transaction
-from app.schemas import ImportRequest, TransactionOut
+from app.ledger import (
+    import_rows,
+    list_client_transactions,
+    record_transaction,
+    reverse_transaction,
+)
+from app.schemas import ClientTransactionsOut, ImportRequest, ReverseRequest, TransactionOut
 
 DbConnection = Annotated[sqlite3.Connection, Depends(get_db)]
 Writer = Annotated[AuthContext, Depends(require_role("writer"))]
+Reader = Annotated[AuthContext, Depends(require_role("reader", "writer"))]
+
+# Ids outside SQLite's 64-bit INTEGER range would raise OverflowError (a 500) in the driver.
+TransactionId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
@@ -98,3 +107,19 @@ def create_import(
             f"Idempotency-Key must be at most {MAX_IDEMPOTENCY_KEY_LENGTH} characters",
         )
     return import_rows(conn, auth, idempotency_key, body.rows)
+
+
+@app.post("/transactions/{txn_id}/reverse", status_code=201)
+def reverse(
+    auth: Writer, conn: DbConnection, txn_id: TransactionId, body: ReverseRequest
+) -> TransactionOut:
+    """Correct a transaction by appending a reversal. History is never rewritten."""
+    return TransactionOut.from_row(reverse_transaction(conn, auth, txn_id, body.reason))
+
+
+@app.get("/clients/{client_ref}/transactions")
+def client_transactions(auth: Reader, conn: DbConnection, client_ref: str) -> ClientTransactionsOut:
+    rows = list_client_transactions(conn, auth.firm_id, client_ref)
+    return ClientTransactionsOut(
+        client_ref=client_ref, transactions=[TransactionOut.from_row(row) for row in rows]
+    )

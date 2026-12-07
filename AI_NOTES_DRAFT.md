@@ -70,3 +70,19 @@
 - Extra: 400 `invalid_idempotency_key` for keys over 255 chars; `extra="forbid"` on the body;
   non-object rows are rejected per row with `invalid_row`.
 - Not handled: the request body size itself is not capped before parsing (only row count).
+
+## Step 5: reversals
+- Check order inside one BEGIN IMMEDIATE: not found (404) -> is a reversal (422) -> already
+  reversed (409) -> overdraft (422) -> insert. So a second reversal of a deposit gives a clear
+  409, not a confusing insufficient_funds.
+- UNIQUE(reverses_id) is the final guard: an IntegrityError on that column is mapped to 409;
+  any other IntegrityError is re-raised. Tested by monkeypatching the pre-check away.
+  (My first version of that test failed: I reversed a deposit, so the overdraft check fired
+  first. Fixed the test by reversing a withdrawal instead.)
+- 404 body is identical for "does not exist" and "belongs to another firm" (tested).
+- Path id limited to 1..2^63-1: larger ints make the sqlite3 driver raise OverflowError (500).
+- `reversed_by` comes from a LEFT JOIN on reverses_id (which has a unique index), shared by all
+  transaction reads via TRANSACTION_SELECT; it is on every TransactionOut, not only the list.
+- Reason: required, stripped, max 500 chars (`missing_field:reason` / `invalid_reason`).
+- Not done / unsure: GET /clients/{ref}/transactions has no pagination yet. Reversing one leg
+  of a transfer is not blocked yet; the transfers step must decide (reverse both legs together).
