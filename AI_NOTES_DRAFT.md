@@ -86,3 +86,22 @@
 - Reason: required, stripped, max 500 chars (`missing_field:reason` / `invalid_reason`).
 - Not done / unsure: GET /clients/{ref}/transactions has no pagination yet. Reversing one leg
   of a transfer is not blocked yet; the transfers step must decide (reverse both legs together).
+
+## Step 6: balances and summaries
+- Changed `utc_now_iso()` to always write 6 microsecond digits (`isoformat(timespec=
+  "microseconds")`): plain `isoformat()` omits them when they are 0, and `known_at` is compared
+  to `recorded_at` as TEXT in SQL, so every stored timestamp must have the same fixed width.
+  `known_at` is converted to UTC in that same format before comparing.
+- `known_at` without a timezone is rejected (422 `invalid_known_at`) instead of guessing UTC.
+- Optional `known_at` filter uses one static query `(? IS NULL OR recorded_at <= ?)` rather
+  than building SQL strings.
+- Summary filters on an occurred_at DATE RANGE, not `strftime(...)` in WHERE, so the
+  (firm_id, client_id, currency, occurred_at) index is used (checked with EXPLAIN QUERY PLAN:
+  index search on firm_id+client_id, temp b-tree only for the GROUP BY).
+- Reversals keep the original's occurred_at, so they land in the corrected month; summary
+  shows `reversals` separately AND inside `net` (net = inflows - outflows - fees + reversals).
+- A currency whose balance nets to zero is still listed ("0.00"); currencies with no rows up to
+  as_of are omitted. Months with no activity are omitted from the summary.
+- New codes: `invalid_month:from|to`, `invalid_range`, `range_too_long`, `invalid_known_at`.
+- Not done: summary is per client and computed on read. A firm-wide dashboard would need a
+  monthly rollup table updated inside the same write transaction.

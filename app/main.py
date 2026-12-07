@@ -3,10 +3,11 @@
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
 from http import HTTPStatus
 from typing import Annotated, Any
 
-from fastapi import Body, Depends, FastAPI, Header, Path, Request
+from fastapi import Body, Depends, FastAPI, Header, Path, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -16,12 +17,24 @@ from app.auth import AuthContext, get_auth, require_role
 from app.db import get_db, get_db_path, init_db
 from app.errors import ApiError
 from app.ledger import (
+    get_balances,
     import_rows,
     list_client_transactions,
+    monthly_summary,
     record_transaction,
     reverse_transaction,
 )
-from app.schemas import ClientTransactionsOut, ImportRequest, ReverseRequest, TransactionOut
+from app.money import from_minor
+from app.schemas import (
+    BalanceOut,
+    ClientTransactionsOut,
+    CurrencyAmount,
+    ImportRequest,
+    MonthSummary,
+    ReverseRequest,
+    SummaryOut,
+    TransactionOut,
+)
 
 DbConnection = Annotated[sqlite3.Connection, Depends(get_db)]
 Writer = Annotated[AuthContext, Depends(require_role("writer"))]
@@ -122,4 +135,46 @@ def client_transactions(auth: Reader, conn: DbConnection, client_ref: str) -> Cl
     rows = list_client_transactions(conn, auth.firm_id, client_ref)
     return ClientTransactionsOut(
         client_ref=client_ref, transactions=[TransactionOut.from_row(row) for row in rows]
+    )
+
+
+@app.get("/clients/{client_ref}/balance")
+def client_balance(
+    auth: Reader,
+    conn: DbConnection,
+    client_ref: str,
+    as_of: date | None = None,
+    known_at: datetime | None = None,
+) -> BalanceOut:
+    """Balance per currency as of a date (default: today, UTC). Currencies are never summed."""
+    as_of = as_of or datetime.now(timezone.utc).date()
+    rows = get_balances(conn, auth.firm_id, client_ref, as_of, known_at)
+    return BalanceOut(
+        client_ref=client_ref,
+        as_of=as_of.isoformat(),
+        known_at=known_at.isoformat() if known_at else None,
+        balances=[
+            CurrencyAmount(
+                currency=row["currency"], amount=from_minor(row["balance_minor"], row["currency"])
+            )
+            for row in rows
+        ],
+    )
+
+
+@app.get("/clients/{client_ref}/summary", response_model_by_alias=True)
+def client_summary(
+    auth: Reader,
+    conn: DbConnection,
+    client_ref: str,
+    from_month: Annotated[str, Query(alias="from")],
+    to_month: Annotated[str, Query(alias="to")],
+) -> SummaryOut:
+    """Monthly inflows, outflows, fees, reversals and net change per currency (YYYY-MM)."""
+    rows = monthly_summary(conn, auth.firm_id, client_ref, from_month, to_month)
+    return SummaryOut(
+        client_ref=client_ref,
+        from_month=from_month,
+        to_month=to_month,
+        months=[MonthSummary.from_row(row) for row in rows],
     )

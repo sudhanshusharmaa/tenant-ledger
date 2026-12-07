@@ -3,7 +3,7 @@
 import sqlite3
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.money import from_minor
 
@@ -61,3 +61,45 @@ class ReverseRequest(BaseModel):
 class ClientTransactionsOut(BaseModel):
     client_ref: str
     transactions: list[TransactionOut]
+
+
+class CurrencyAmount(BaseModel):
+    currency: str
+    amount: str
+
+
+class BalanceOut(BaseModel):
+    client_ref: str
+    as_of: str
+    known_at: str | None
+    balances: list[CurrencyAmount]
+
+
+class MonthSummary(BaseModel):
+    month: str  # YYYY-MM
+    currency: str
+    inflows: str  # deposits + transfers in
+    outflows: str  # withdrawals + transfers out, as a positive number
+    fees: str  # positive number
+    reversals: str  # signed
+    net: str  # signed: inflows - outflows - fees + reversals
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "MonthSummary":
+        currency = row["currency"]
+        return cls(
+            month=row["month"],
+            currency=currency,
+            inflows=from_minor(row["inflows_minor"], currency),
+            outflows=from_minor(row["outflows_minor"], currency),
+            fees=from_minor(row["fees_minor"], currency),
+            reversals=from_minor(row["reversals_minor"], currency),
+            net=from_minor(row["net_minor"], currency),
+        )
+
+
+class SummaryOut(BaseModel):
+    client_ref: str
+    from_month: str = Field(serialization_alias="from")
+    to_month: str = Field(serialization_alias="to")
+    months: list[MonthSummary]

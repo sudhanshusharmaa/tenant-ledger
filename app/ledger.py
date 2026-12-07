@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
 from app.auth import AuthContext
-from app.db import utc_now_iso, write_transaction
+from app.db import to_utc_iso, utc_now_iso, write_transaction
 from app.errors import ApiError
 from app.money import CURRENCY_EXPONENTS, MoneyError, parse_amount, to_minor
 
@@ -22,6 +22,8 @@ DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_EXTERNAL_ID_LENGTH = 128
 MAX_IMPORT_ROWS = 1000
 MAX_REASON_LENGTH = 500
+MAX_SUMMARY_MONTHS = 36
+MONTH_PATTERN = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 
 # The sign of a stored amount comes from its type, never from the input.
 SIGN_BY_TYPE = {"deposit": 1, "transfer_in": 1, "withdrawal": -1, "fee": -1, "transfer_out": -1}
@@ -305,18 +307,94 @@ def get_transaction(conn: sqlite3.Connection, firm_id: int, txn_id: int) -> sqli
     ).fetchone()
 
 
-def list_client_transactions(
-    conn: sqlite3.Connection, firm_id: int, client_ref: str
-) -> list[sqlite3.Row]:
+def get_client_id(conn: sqlite3.Connection, firm_id: int, client_ref: str) -> int:
+    """Look up a client of the caller's firm; another firm's client is simply not found."""
     client = conn.execute(
         "SELECT id FROM clients WHERE firm_id = ? AND client_ref = ?", (firm_id, client_ref)
     ).fetchone()
     if client is None:
         raise NotFound("client")
+    return client["id"]
+
+
+def list_client_transactions(
+    conn: sqlite3.Connection, firm_id: int, client_ref: str
+) -> list[sqlite3.Row]:
     return conn.execute(
         f"{TRANSACTION_SELECT} WHERE t.firm_id = ? AND t.client_id = ?"
         " ORDER BY t.occurred_at, t.id",
-        (firm_id, client["id"]),
+        (firm_id, get_client_id(conn, firm_id, client_ref)),
+    ).fetchall()
+
+
+def get_balances(
+    conn: sqlite3.Connection,
+    firm_id: int,
+    client_ref: str,
+    as_of: date,
+    known_at: datetime | None = None,
+) -> list[sqlite3.Row]:
+    """Balance per currency of everything that occurred on or before as_of.
+
+    known_at (optional) also hides rows recorded after that moment, which reproduces the
+    balance as it was reported at the time, before later corrections were entered.
+    """
+    if known_at is not None and known_at.tzinfo is None:
+        raise ValidationFailed(["invalid_known_at"])
+    known_at_text = to_utc_iso(known_at) if known_at is not None else None
+    return conn.execute(
+        "SELECT currency, SUM(amount_minor) AS balance_minor FROM transactions"
+        " WHERE firm_id = ? AND client_id = ? AND occurred_at <= ?"
+        " AND (? IS NULL OR recorded_at <= ?)"
+        " GROUP BY currency ORDER BY currency",
+        (
+            firm_id, get_client_id(conn, firm_id, client_ref), as_of.isoformat(),
+            known_at_text, known_at_text,
+        ),
+    ).fetchall()
+
+
+def _parse_month(value: str, field: str) -> tuple[int, int]:
+    match = MONTH_PATTERN.match(value)
+    if match is None:
+        raise ValidationFailed([f"invalid_month:{field}"])
+    return int(match.group(1)), int(match.group(2))
+
+
+def _month_range(from_month: str, to_month: str) -> tuple[str, str]:
+    """Validate YYYY-MM bounds; return [first day of from, first day after to) as dates."""
+    from_year, from_mon = _parse_month(from_month, "from")
+    to_year, to_mon = _parse_month(to_month, "to")
+    month_count = (to_year * 12 + to_mon) - (from_year * 12 + from_mon) + 1
+    if month_count < 1:
+        raise ValidationFailed(["invalid_range"])
+    if month_count > MAX_SUMMARY_MONTHS:
+        raise ValidationFailed(["range_too_long"])
+    end_year, end_mon = (to_year + 1, 1) if to_mon == 12 else (to_year, to_mon + 1)
+    return f"{from_year:04d}-{from_mon:02d}-01", f"{end_year:04d}-{end_mon:02d}-01"
+
+
+def monthly_summary(
+    conn: sqlite3.Connection, firm_id: int, client_ref: str, from_month: str, to_month: str
+) -> list[sqlite3.Row]:
+    """One query: per month and currency, inflows / outflows / fees as positive numbers,
+    reversals and net as signed sums. A reversal keeps its original's occurred_at, so it
+    lands in the same month as the transaction it corrects."""
+    start, end = _month_range(from_month, to_month)
+    return conn.execute(
+        "SELECT strftime('%Y-%m', occurred_at) AS month, currency,"
+        " SUM(CASE WHEN type IN ('deposit', 'transfer_in') THEN amount_minor ELSE 0 END)"
+        "   AS inflows_minor,"
+        " SUM(CASE WHEN type IN ('withdrawal', 'transfer_out') THEN -amount_minor ELSE 0 END)"
+        "   AS outflows_minor,"
+        " SUM(CASE WHEN type = 'fee' THEN -amount_minor ELSE 0 END) AS fees_minor,"
+        " SUM(CASE WHEN type = 'reversal' THEN amount_minor ELSE 0 END) AS reversals_minor,"
+        " SUM(amount_minor) AS net_minor"
+        " FROM transactions"
+        # A date range (not strftime in WHERE) so the (firm_id, client_id, ...) index is used.
+        " WHERE firm_id = ? AND client_id = ? AND occurred_at >= ? AND occurred_at < ?"
+        " GROUP BY month, currency ORDER BY month, currency",
+        (firm_id, get_client_id(conn, firm_id, client_ref), start, end),
     ).fetchall()
 
 

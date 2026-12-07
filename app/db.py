@@ -112,8 +112,14 @@ def get_db_path() -> str:
     return os.environ.get("LEDGER_DB", DEFAULT_DB_PATH)
 
 
+def to_utc_iso(moment: datetime) -> str:
+    """Fixed-width UTC timestamp (always 6 microsecond digits, always +00:00), so stored
+    timestamps compare correctly as plain strings in SQL."""
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return to_utc_iso(datetime.now(timezone.utc))
 
 
 def get_connection(db_path: str) -> sqlite3.Connection:
