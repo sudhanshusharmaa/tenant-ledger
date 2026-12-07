@@ -1,5 +1,6 @@
 """Pydantic response models. Money is always a decimal string, never a float."""
 
+import json
 import sqlite3
 from typing import Any
 
@@ -119,3 +120,29 @@ class SupportViewOut(BaseModel):
     balances: list[CurrencyAmount]
     transaction_count: int
     last_activity_date: str | None
+
+
+class AuditEntryOut(BaseModel):
+    id: int
+    actor: str
+    action: str
+    entity: str
+    entity_id: str
+    details: dict[str, Any]
+    at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "AuditEntryOut":
+        return cls(
+            id=row["id"],
+            actor=row["actor"],
+            action=row["action"],
+            entity=row["entity"],
+            entity_id=row["entity_id"],
+            details=json.loads(row["details_json"]),
+            at=row["at"],
+        )
+
+
+class AuditLogOut(BaseModel):
+    entries: list[AuditEntryOut]

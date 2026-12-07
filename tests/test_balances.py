@@ -110,6 +110,16 @@ def test_known_at_without_timezone_is_rejected(client, headers_a_writer, headers
     assert response.json() == {"error": "validation_failed", "detail": ["invalid_known_at"]}
 
 
+def test_known_at_out_of_range_is_rejected_not_a_500(client, headers_a_writer, headers_a_reader):
+    _create(client, headers_a_writer)
+
+    # In UTC this moment is before year 1, which Python cannot represent.
+    response = _balance(client, headers_a_reader, known_at="0001-01-01T00:00:00+01:00")
+
+    assert response.status_code == 422
+    assert response.json() == {"error": "validation_failed", "detail": ["invalid_known_at"]}
+
+
 @pytest.mark.parametrize("as_of", ["2026-13-01", "yesterday", "31/03/2026"])
 def test_bad_as_of_is_rejected(client, headers_a_writer, headers_a_reader, as_of):
     _create(client, headers_a_writer)

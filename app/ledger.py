@@ -19,13 +19,15 @@ from app.money import CURRENCY_EXPONENTS, MoneyError, parse_amount, to_minor
 REQUIRED_FIELDS = ("client_ref", "type", "amount", "currency", "occurred_at")
 TRANSFER_REQUIRED_FIELDS = ("from_client_ref", "to_client_ref", "amount", "currency", "occurred_at")
 ROW_TYPES = ("deposit", "withdrawal", "fee")  # transfers and reversals have their own endpoints
-CLIENT_REF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Patterns are used with fullmatch(): with match(), "$" would also accept a trailing newline.
+CLIENT_REF_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
 MAX_EXTERNAL_ID_LENGTH = 128
 MAX_IMPORT_ROWS = 1000
 MAX_REASON_LENGTH = 500
 MAX_SUMMARY_MONTHS = 36
-MONTH_PATTERN = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+AUDIT_ENTITIES = ("transaction", "transfer", "import_batch")
+MONTH_PATTERN = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
 
 # The sign of a stored amount comes from its type, never from the input.
 SIGN_BY_TYPE = {"deposit": 1, "transfer_in": 1, "withdrawal": -1, "fee": -1, "transfer_out": -1}
@@ -126,7 +128,7 @@ def _is_known_currency(value: object) -> bool:
 
 def _parse_occurred_at(raw: object) -> tuple[date | None, str | None]:
     """Return (date, None) or (None, error_code)."""
-    if not isinstance(raw, str) or not DATE_PATTERN.match(raw):
+    if not isinstance(raw, str) or not DATE_PATTERN.fullmatch(raw):
         return None, "invalid_date"
     try:
         occurred_at = date.fromisoformat(raw)
@@ -153,7 +155,7 @@ def _parse_amount_minor(raw: object, currency: object) -> tuple[int | None, str 
 
 
 def _is_valid_client_ref(value: object) -> bool:
-    return isinstance(value, str) and CLIENT_REF_PATTERN.match(value) is not None
+    return isinstance(value, str) and CLIENT_REF_PATTERN.fullmatch(value) is not None
 
 
 def _missing_and_present(
@@ -404,9 +406,14 @@ def get_balances(
     known_at (optional) also hides rows recorded after that moment, which reproduces the
     balance as it was reported at the time, before later corrections were entered.
     """
-    if known_at is not None and known_at.tzinfo is None:
-        raise ValidationFailed(["invalid_known_at"])
-    known_at_text = to_utc_iso(known_at) if known_at is not None else None
+    known_at_text = None
+    if known_at is not None:
+        if known_at.tzinfo is None:
+            raise ValidationFailed(["invalid_known_at"])
+        try:
+            known_at_text = to_utc_iso(known_at)
+        except OverflowError:  # e.g. 0001-01-01T00:00+01:00 is before year 1 in UTC
+            raise ValidationFailed(["invalid_known_at"]) from None
     return conn.execute(
         "SELECT currency, SUM(amount_minor) AS balance_minor FROM transactions"
         " WHERE firm_id = ? AND client_id = ? AND occurred_at <= ?"
@@ -420,7 +427,7 @@ def get_balances(
 
 
 def _parse_month(value: str, field: str) -> tuple[int, int]:
-    match = MONTH_PATTERN.match(value)
+    match = MONTH_PATTERN.fullmatch(value)
     if match is None:
         raise ValidationFailed([f"invalid_month:{field}"])
     return int(match.group(1)), int(match.group(2))
@@ -730,3 +737,22 @@ def get_support_view(conn: sqlite3.Connection, firm_id: int, client_ref: str) ->
         "transaction_count": activity["transaction_count"],
         "last_activity_date": activity["last_activity_date"],
     }
+
+
+def list_audit_entries(
+    conn: sqlite3.Connection,
+    firm_id: int,
+    entity: str | None,
+    entity_id: str | None,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """Who changed what, and when: the caller's firm's audit rows, newest first.
+    Optional filters narrow it to one kind of entity and/or one entity id."""
+    if entity is not None and entity not in AUDIT_ENTITIES:
+        raise ValidationFailed(["invalid_entity"])
+    return conn.execute(
+        "SELECT id, actor, action, entity, entity_id, details_json, at FROM audit_log"
+        " WHERE firm_id = ? AND (? IS NULL OR entity = ?) AND (? IS NULL OR entity_id = ?)"
+        " ORDER BY at DESC, id DESC LIMIT ?",
+        (firm_id, entity, entity, entity_id, entity_id, limit),
+    ).fetchall()

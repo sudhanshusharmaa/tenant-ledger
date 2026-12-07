@@ -20,6 +20,7 @@ from app.ledger import (
     get_balances,
     get_support_view,
     import_rows,
+    list_audit_entries,
     list_client_transactions,
     monthly_summary,
     record_transaction,
@@ -28,6 +29,8 @@ from app.ledger import (
 )
 from app.money import from_minor
 from app.schemas import (
+    AuditEntryOut,
+    AuditLogOut,
     BalanceOut,
     ClientTransactionsOut,
     CurrencyAmount,
@@ -51,6 +54,7 @@ AnyRole = Annotated[AuthContext, Depends(require_role("support", "reader", "writ
 TransactionId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
+MAX_AUDIT_LIMIT = 500
 
 
 @asynccontextmanager
@@ -84,6 +88,16 @@ async def handle_http_exception(_request: Request, exc: StarletteHTTPException) 
     # Framework errors such as unknown route (404) or wrong method (405).
     error = HTTPStatus(exc.status_code).phrase.lower().replace(" ", "_")
     return _error_response(exc.status_code, error, exc.detail)
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    """Last resort: keep the error shape and never leak internals. Starlette re-raises the
+    exception after this response, so the server still logs the full traceback."""
+    if isinstance(exc, sqlite3.OperationalError) and "database is locked" in str(exc):
+        # The write lock stayed busy longer than busy_timeout: safe for the client to retry.
+        return _error_response(503, "database_busy", "the ledger is busy, please retry")
+    return _error_response(500, "internal_error", "unexpected error")
 
 
 @app.get("/health")
@@ -214,3 +228,16 @@ def support_view(auth: AnyRole, conn: DbConnection, client_ref: str) -> SupportV
         transaction_count=view["transaction_count"],
         last_activity_date=view["last_activity_date"],
     )
+
+
+@app.get("/audit")
+def audit_log(
+    auth: Reader,
+    conn: DbConnection,
+    entity: str | None = None,
+    entity_id: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_AUDIT_LIMIT)] = 100,
+) -> AuditLogOut:
+    """Compliance view: who changed what, and when, for the caller's firm only."""
+    rows = list_audit_entries(conn, auth.firm_id, entity, entity_id, limit)
+    return AuditLogOut(entries=[AuditEntryOut.from_row(row) for row in rows])

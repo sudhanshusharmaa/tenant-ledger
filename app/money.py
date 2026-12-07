@@ -11,7 +11,8 @@ CURRENCY_EXPONENTS = {"USD": 2, "EUR": 2, "GBP": 2, "INR": 2, "JPY": 0}
 MAX_AMOUNT_MINOR = 10**15
 
 # Plain positive decimal: digits, optional fraction. No sign, exponent, underscores, NaN or Inf.
-AMOUNT_PATTERN = re.compile(r"^\d+(\.\d+)?$")
+# Patterns are used with fullmatch(): with match(), "$" would also accept a trailing newline.
+AMOUNT_PATTERN = re.compile(r"\d+(\.\d+)?")
 MAX_AMOUNT_TEXT_LENGTH = 40
 
 
@@ -37,7 +38,7 @@ def parse_amount(raw: object) -> Decimal:
     if (
         isinstance(raw, str)
         and len(raw) <= MAX_AMOUNT_TEXT_LENGTH
-        and AMOUNT_PATTERN.match(raw)
+        and AMOUNT_PATTERN.fullmatch(raw)
     ):
         return Decimal(raw)
     raise MoneyError("invalid_amount")

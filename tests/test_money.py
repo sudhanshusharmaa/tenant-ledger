@@ -32,7 +32,9 @@ def test_to_minor_rejects_bad_amounts(amount, currency, code):
     assert excinfo.value.code == code
 
 
-@pytest.mark.parametrize("raw", [10.5, True, "1e3", "1_000", " 5", "-5", "abc", "", None, "9" * 41])
+@pytest.mark.parametrize(
+    "raw", [10.5, True, "1e3", "1_000", " 5", "5\n", "-5", "abc", "", None, "9" * 41]
+)
 def test_parse_amount_rejects_floats_and_odd_formats(raw):
     with pytest.raises(MoneyError, match="invalid_amount"):
         parse_amount(raw)
