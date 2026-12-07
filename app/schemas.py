@@ -1,1 +1,41 @@
-"""Pydantic request/response models."""
+"""Pydantic response models. Money is always a decimal string, never a float."""
+
+import sqlite3
+
+from pydantic import BaseModel
+
+from app.money import from_minor
+
+
+class TransactionOut(BaseModel):
+    id: int
+    client_ref: str
+    type: str
+    amount: str  # signed decimal string, e.g. "-10.50" for a withdrawal
+    currency: str
+    occurred_at: str
+    recorded_at: str
+    external_id: str | None
+    reverses_id: int | None
+    transfer_id: str | None
+    reason: str | None
+    possible_duplicate: bool
+    created_by: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "TransactionOut":
+        return cls(
+            id=row["id"],
+            client_ref=row["client_ref"],
+            type=row["type"],
+            amount=from_minor(row["amount_minor"], row["currency"]),
+            currency=row["currency"],
+            occurred_at=row["occurred_at"],
+            recorded_at=row["recorded_at"],
+            external_id=row["external_id"],
+            reverses_id=row["reverses_id"],
+            transfer_id=row["transfer_id"],
+            reason=row["reason"],
+            possible_duplicate=bool(row["possible_duplicate"]),
+            created_by=row["created_by"],
+        )
