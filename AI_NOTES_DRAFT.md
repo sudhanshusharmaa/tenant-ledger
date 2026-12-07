@@ -52,3 +52,21 @@
   client in UTC+ late at night could see their "today" rejected. Extra body fields are ignored.
 - Caught my own bug before tests: `currency in dict` raised TypeError for a non-string currency
   (e.g. a list); added `_is_known_currency`.
+
+## Step 4: bulk import
+- Idempotency key is CLAIMED first (insert import_batches row with result_json NULL inside
+  BEGIN IMMEDIATE), rows are processed, then result_json + the "import" audit row are written
+  in one transaction. Two concurrent requests with the same key cannot both process the file:
+  the second sees an unfinished batch and gets 409 `import_in_progress` (code not in the spec).
+- Trade-off I flagged: because each row commits on its own (as specified), a crash mid-import
+  leaves the batch unfinished and that key stays 409 forever; the client must retry with a new
+  key (rows with external_id are then deduped; rows without one would only be flagged
+  possible_duplicate). Alternative: one BEGIN IMMEDIATE for the whole file with a SAVEPOINT
+  per row: bad rows still do not block good ones, and a crash leaves nothing behind.
+- New imports also return 200 (not 201), so a replay is byte-identical, status included.
+- Duplicate rows report `transaction_id` = the EXISTING transaction holding that external_id.
+- Each row's `transaction.create` audit entry carries `import_batch_id`, so compliance can trace
+  a transaction back to the file it came from.
+- Extra: 400 `invalid_idempotency_key` for keys over 255 chars; `extra="forbid"` on the body;
+  non-object rows are rejected per row with `invalid_row`.
+- Not handled: the request body size itself is not capped before parsing (only row count).

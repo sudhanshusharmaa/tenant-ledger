@@ -3,6 +3,7 @@
 Every query that touches tenant data filters by firm_id, which comes from the caller's API key.
 """
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -19,6 +20,7 @@ ROW_TYPES = ("deposit", "withdrawal", "fee")  # transfers and reversals have the
 CLIENT_REF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_EXTERNAL_ID_LENGTH = 128
+MAX_IMPORT_ROWS = 1000
 
 # The sign of a stored amount comes from its type, never from the input.
 SIGN_BY_TYPE = {"deposit": 1, "transfer_in": 1, "withdrawal": -1, "fee": -1, "transfer_out": -1}
@@ -51,6 +53,25 @@ class DuplicateTransaction(ApiError):
             409, "duplicate", {"external_id": external_id, "transaction_id": existing_id}
         )
         self.existing_id = existing_id
+
+
+class TooManyRows(ApiError):
+    def __init__(self, row_count: int) -> None:
+        super().__init__(413, "too_many_rows", f"{row_count} rows; the maximum is {MAX_IMPORT_ROWS}")
+
+
+class IdempotencyKeyReused(ApiError):
+    def __init__(self) -> None:
+        super().__init__(
+            409, "idempotency_key_reused", "this Idempotency-Key was used with a different body"
+        )
+
+
+class ImportInProgress(ApiError):
+    def __init__(self) -> None:
+        super().__init__(
+            409, "import_in_progress", "an import with this Idempotency-Key has not finished"
+        )
 
 
 def _is_missing(value: object) -> bool:
@@ -201,7 +222,12 @@ def _has_similar_transaction(
     return row is not None
 
 
-def record_transaction(conn: sqlite3.Connection, auth: AuthContext, row: object) -> sqlite3.Row:
+def record_transaction(
+    conn: sqlite3.Connection,
+    auth: AuthContext,
+    row: object,
+    import_batch_id: int | None = None,
+) -> sqlite3.Row:
     """Validate and record one deposit/withdrawal/fee atomically, with its audit row.
 
     Raises ValidationFailed, DuplicateTransaction or InsufficientFunds; nothing is written then.
@@ -240,6 +266,7 @@ def record_transaction(conn: sqlite3.Connection, auth: AuthContext, row: object)
             "client_ref": txn.client_ref, "type": txn.type, "amount_minor": signed,
             "currency": txn.currency, "occurred_at": txn.occurred_at.isoformat(),
             "external_id": txn.external_id, "possible_duplicate": possible_duplicate,
+            "import_batch_id": import_batch_id,
         })
     return get_transaction(conn, auth.firm_id, txn_id)
 
@@ -250,3 +277,107 @@ def get_transaction(conn: sqlite3.Connection, firm_id: int, txn_id: int) -> sqli
         " WHERE t.firm_id = ? AND t.id = ?",
         (firm_id, txn_id),
     ).fetchone()
+
+
+def import_request_hash(rows: list) -> str:
+    """sha256 of the body as canonical JSON (sorted keys, no whitespace)."""
+    canonical = json.dumps({"rows": rows}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _claim_import_batch(
+    conn: sqlite3.Connection, auth: AuthContext, idempotency_key: str, request_hash: str
+) -> tuple[int, dict | None]:
+    """Return (batch_id, stored result) for a finished earlier import with the same key and
+    body, or (new batch_id, None) after claiming the key. BEGIN IMMEDIATE makes the
+    check-then-insert atomic, so two concurrent requests cannot both claim the same key."""
+    with write_transaction(conn):
+        existing = conn.execute(
+            "SELECT id, request_hash, result_json FROM import_batches"
+            " WHERE firm_id = ? AND idempotency_key = ?",
+            (auth.firm_id, idempotency_key),
+        ).fetchone()
+        if existing is not None:
+            if existing["request_hash"] != request_hash:
+                raise IdempotencyKeyReused()
+            if existing["result_json"] is None:
+                raise ImportInProgress()
+            return existing["id"], json.loads(existing["result_json"])
+
+        batch_id = conn.execute(
+            "INSERT INTO import_batches"
+            " (firm_id, idempotency_key, request_hash, created_by, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (auth.firm_id, idempotency_key, request_hash, auth.actor, utc_now_iso()),
+        ).lastrowid
+    return batch_id, None
+
+
+def _import_one_row(
+    conn: sqlite3.Connection, auth: AuthContext, index: int, row: object, batch_id: int
+) -> dict:
+    """Record one row in its own write transaction and describe the outcome."""
+    try:
+        txn = record_transaction(conn, auth, row, import_batch_id=batch_id)
+    except ValidationFailed as exc:
+        return {"index": index, "status": "rejected", "errors": exc.errors}
+    except InsufficientFunds:
+        return {"index": index, "status": "rejected", "errors": ["insufficient_funds"]}
+    except DuplicateTransaction as exc:
+        # transaction_id points at the row that already holds this external_id.
+        return {"index": index, "status": "duplicate", "transaction_id": exc.existing_id}
+    return {
+        "index": index,
+        "status": "accepted",
+        "transaction_id": txn["id"],
+        "possible_duplicate": bool(txn["possible_duplicate"]),
+    }
+
+
+def _finish_import_batch(
+    conn: sqlite3.Connection, auth: AuthContext, batch_id: int, idempotency_key: str, result: dict
+) -> None:
+    with write_transaction(conn):
+        conn.execute(
+            "UPDATE import_batches SET result_json = ? WHERE id = ? AND firm_id = ?",
+            (json.dumps(result), batch_id, auth.firm_id),
+        )
+        write_audit(conn, auth, "import", "import_batch", batch_id, {
+            "idempotency_key": idempotency_key,
+            "rows": len(result["rows"]),
+            "accepted": result["accepted"],
+            "rejected": result["rejected"],
+            "duplicates": result["duplicates"],
+        })
+
+
+def import_rows(
+    conn: sqlite3.Connection, auth: AuthContext, idempotency_key: str, rows: list
+) -> dict:
+    """Import rows one by one; a bad row never blocks the others.
+
+    Re-sending the same body with the same Idempotency-Key returns the stored result and
+    inserts nothing; the same key with a different body raises IdempotencyKeyReused.
+    """
+    if len(rows) > MAX_IMPORT_ROWS:
+        raise TooManyRows(len(rows))
+
+    batch_id, stored_result = _claim_import_batch(
+        conn, auth, idempotency_key, import_request_hash(rows)
+    )
+    if stored_result is not None:
+        return stored_result
+
+    row_results = [
+        _import_one_row(conn, auth, index, row, batch_id) for index, row in enumerate(rows)
+    ]
+    statuses = [row_result["status"] for row_result in row_results]
+    result = {
+        "batch_id": batch_id,
+        "accepted": statuses.count("accepted"),
+        "rejected": statuses.count("rejected"),
+        "duplicates": statuses.count("duplicate"),
+        "rows": row_results,
+    }
+    _finish_import_batch(conn, auth, batch_id, idempotency_key, result)
+    return result

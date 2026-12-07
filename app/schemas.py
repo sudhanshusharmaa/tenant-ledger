@@ -1,10 +1,19 @@
 """Pydantic response models. Money is always a decimal string, never a float."""
 
 import sqlite3
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app.money import from_minor
+
+
+class ImportRequest(BaseModel):
+    # Rows stay as raw JSON values; ledger.validate_row checks each one so that a bad row is
+    # reported per row instead of failing the whole request.
+    model_config = ConfigDict(extra="forbid")
+
+    rows: list[Any]
 
 
 class TransactionOut(BaseModel):

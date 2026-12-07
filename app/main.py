@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import Annotated, Any
 
-from fastapi import Body, Depends, FastAPI, Request
+from fastapi import Body, Depends, FastAPI, Header, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -15,11 +15,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.auth import AuthContext, get_auth, require_role
 from app.db import get_db, get_db_path, init_db
 from app.errors import ApiError
-from app.ledger import record_transaction
-from app.schemas import TransactionOut
+from app.ledger import import_rows, record_transaction
+from app.schemas import ImportRequest, TransactionOut
 
 DbConnection = Annotated[sqlite3.Connection, Depends(get_db)]
 Writer = Annotated[AuthContext, Depends(require_role("writer"))]
+
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
 
 @asynccontextmanager
@@ -73,3 +75,26 @@ def create_transaction(
     """Record one deposit, withdrawal or fee. The body is validated by ledger.validate_row so
     that this endpoint and bulk imports report the same error codes."""
     return TransactionOut.from_row(record_transaction(conn, auth, row))
+
+
+@app.post("/imports")
+def create_import(
+    auth: Writer,
+    conn: DbConnection,
+    body: ImportRequest,
+    idempotency_key: Annotated[str | None, Header()] = None,
+) -> dict[str, Any]:
+    """Bulk import. Each row is recorded on its own, so bad rows never block good ones.
+
+    Always 200: a replay with the same Idempotency-Key and body returns the stored result
+    unchanged, so a client that retries after a timeout sees exactly the same response.
+    """
+    if idempotency_key is None or idempotency_key.strip() == "":
+        raise ApiError(400, "missing_idempotency_key", "the Idempotency-Key header is required")
+    if len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise ApiError(
+            400,
+            "invalid_idempotency_key",
+            f"Idempotency-Key must be at most {MAX_IDEMPOTENCY_KEY_LENGTH} characters",
+        )
+    return import_rows(conn, auth, idempotency_key, body.rows)
