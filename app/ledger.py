@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
@@ -16,6 +17,7 @@ from app.errors import ApiError
 from app.money import CURRENCY_EXPONENTS, MoneyError, parse_amount, to_minor
 
 REQUIRED_FIELDS = ("client_ref", "type", "amount", "currency", "occurred_at")
+TRANSFER_REQUIRED_FIELDS = ("from_client_ref", "to_client_ref", "amount", "currency", "occurred_at")
 ROW_TYPES = ("deposit", "withdrawal", "fee")  # transfers and reversals have their own endpoints
 CLIENT_REF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -34,6 +36,16 @@ class NewTransaction:
     client_ref: str
     type: str
     amount_minor: int  # always positive here; the sign is applied when recording
+    currency: str
+    occurred_at: date
+    external_id: str | None
+
+
+@dataclass(frozen=True)
+class NewTransfer:
+    from_client_ref: str
+    to_client_ref: str
+    amount_minor: int  # positive; transfer_out leg stores -amount, transfer_in leg +amount
     currency: str
     occurred_at: date
     external_id: str | None
@@ -69,6 +81,15 @@ class NotFound(ApiError):
 class CannotReverseReversal(ApiError):
     def __init__(self) -> None:
         super().__init__(422, "cannot_reverse_reversal", "a reversal cannot itself be reversed")
+
+
+class CannotReverseTransferLeg(ApiError):
+    def __init__(self) -> None:
+        super().__init__(
+            422,
+            "cannot_reverse_transfer_leg",
+            "reversing one leg would unbalance the transfer; post an opposite transfer instead",
+        )
 
 
 class AlreadyReversed(ApiError):
@@ -131,19 +152,24 @@ def _parse_amount_minor(raw: object, currency: object) -> tuple[int | None, str 
         return None, exc.code
 
 
-def validate_row(row: object) -> tuple[NewTransaction | None, list[str]]:
-    """Validate one input row. Returns (parsed row, []) or (None, [error codes])."""
-    if not isinstance(row, dict):
-        return None, ["invalid_row"]
-    errors = [f"missing_field:{name}" for name in REQUIRED_FIELDS if _is_missing(row.get(name))]
-    present = {name: row.get(name) for name in REQUIRED_FIELDS if not _is_missing(row.get(name))}
+def _is_valid_client_ref(value: object) -> bool:
+    return isinstance(value, str) and CLIENT_REF_PATTERN.match(value) is not None
 
-    if "client_ref" in present and not (
-        isinstance(present["client_ref"], str) and CLIENT_REF_PATTERN.match(present["client_ref"])
-    ):
-        errors.append("invalid_client_ref")
-    if "type" in present and present["type"] not in ROW_TYPES:
-        errors.append("invalid_type")
+
+def _missing_and_present(
+    row: dict, required_fields: tuple[str, ...]
+) -> tuple[list[str], dict[str, object]]:
+    missing = [f"missing_field:{name}" for name in required_fields if _is_missing(row.get(name))]
+    present = {name: row.get(name) for name in required_fields if not _is_missing(row.get(name))}
+    return missing, present
+
+
+def _validate_money_fields(
+    row: dict, present: dict[str, object]
+) -> tuple[int | None, date | None, list[str]]:
+    """Checks shared by single rows and transfers: currency, amount, occurred_at, external_id.
+    Returns (amount_minor, occurred_at, error codes)."""
+    errors = []
     if "currency" in present and not _is_known_currency(present["currency"]):
         errors.append("unknown_currency")
 
@@ -164,6 +190,20 @@ def validate_row(row: object) -> tuple[NewTransaction | None, list[str]]:
         isinstance(external_id, str) and 0 < len(external_id) <= MAX_EXTERNAL_ID_LENGTH
     ):
         errors.append("invalid_external_id")
+    return amount_minor, occurred_at, errors
+
+
+def validate_row(row: object) -> tuple[NewTransaction | None, list[str]]:
+    """Validate one input row. Returns (parsed row, []) or (None, [error codes])."""
+    if not isinstance(row, dict):
+        return None, ["invalid_row"]
+    errors, present = _missing_and_present(row, REQUIRED_FIELDS)
+    if "client_ref" in present and not _is_valid_client_ref(present["client_ref"]):
+        errors.append("invalid_client_ref")
+    if "type" in present and present["type"] not in ROW_TYPES:
+        errors.append("invalid_type")
+    amount_minor, occurred_at, money_errors = _validate_money_fields(row, present)
+    errors.extend(money_errors)
 
     if errors:
         return None, errors
@@ -173,7 +213,32 @@ def validate_row(row: object) -> tuple[NewTransaction | None, list[str]]:
         amount_minor=amount_minor,
         currency=row["currency"],
         occurred_at=occurred_at,
-        external_id=external_id,
+        external_id=row.get("external_id"),
+    ), []
+
+
+def validate_transfer(body: object) -> tuple[NewTransfer | None, list[str]]:
+    """Validate a transfer request. Returns (parsed transfer, []) or (None, [error codes])."""
+    if not isinstance(body, dict):
+        return None, ["invalid_row"]
+    errors, present = _missing_and_present(body, TRANSFER_REQUIRED_FIELDS)
+    for field in ("from_client_ref", "to_client_ref"):
+        if field in present and not _is_valid_client_ref(present[field]):
+            errors.append(f"invalid_client_ref:{field}")
+    if body.get("from_client_ref") == body.get("to_client_ref") and "from_client_ref" in present:
+        errors.append("same_client")
+    amount_minor, occurred_at, money_errors = _validate_money_fields(body, present)
+    errors.extend(money_errors)
+
+    if errors:
+        return None, errors
+    return NewTransfer(
+        from_client_ref=body["from_client_ref"],
+        to_client_ref=body["to_client_ref"],
+        amount_minor=amount_minor,
+        currency=body["currency"],
+        occurred_at=occurred_at,
+        external_id=body.get("external_id"),
     ), []
 
 
@@ -453,6 +518,8 @@ def reverse_transaction(
             raise NotFound("transaction")
         if original["type"] == "reversal":
             raise CannotReverseReversal()
+        if original["transfer_id"] is not None:
+            raise CannotReverseTransferLeg()
         existing_reversal_id = _find_reversal_of(conn, auth.firm_id, txn_id)
         if existing_reversal_id is not None:
             raise AlreadyReversed(existing_reversal_id)
@@ -575,3 +642,91 @@ def import_rows(
     }
     _finish_import_batch(conn, auth, batch_id, idempotency_key, result)
     return result
+
+
+def _insert_transfer_leg(
+    conn: sqlite3.Connection,
+    auth: AuthContext,
+    client_id: int,
+    leg_type: str,
+    transfer: NewTransfer,
+    transfer_id: str,
+    external_id: str | None,
+) -> int:
+    return conn.execute(
+        "INSERT INTO transactions (firm_id, client_id, type, amount_minor, currency,"
+        " occurred_at, recorded_at, external_id, transfer_id, created_by)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            auth.firm_id, client_id, leg_type, SIGN_BY_TYPE[leg_type] * transfer.amount_minor,
+            transfer.currency, transfer.occurred_at.isoformat(), utc_now_iso(), external_id,
+            transfer_id, auth.actor,
+        ),
+    ).lastrowid
+
+
+def record_transfer(
+    conn: sqlite3.Connection, auth: AuthContext, body: object
+) -> tuple[str, sqlite3.Row, sqlite3.Row]:
+    """Move money between two clients of the caller's firm.
+
+    Both legs and the audit row are written in ONE write transaction: either the whole
+    transfer exists or none of it does. Returns (transfer_id, out leg, in leg).
+    Both clients must already exist; a typo in to_client_ref must not create a new client.
+    """
+    transfer, errors = validate_transfer(body)
+    if errors:
+        raise ValidationFailed(errors)
+
+    with write_transaction(conn):
+        if transfer.external_id is not None:
+            existing_id = _find_by_external_id(conn, auth.firm_id, transfer.external_id)
+            if existing_id is not None:
+                raise DuplicateTransaction(transfer.external_id, existing_id)
+        from_client_id = get_client_id(conn, auth.firm_id, transfer.from_client_ref)
+        to_client_id = get_client_id(conn, auth.firm_id, transfer.to_client_ref)
+
+        balance = current_balance_minor(conn, auth.firm_id, from_client_id, transfer.currency)
+        if balance - transfer.amount_minor < 0:
+            raise InsufficientFunds()
+
+        transfer_id = str(uuid.uuid4())
+        # external_id is UNIQUE per firm, so it is stored on the out leg only.
+        out_id = _insert_transfer_leg(
+            conn, auth, from_client_id, "transfer_out", transfer, transfer_id, transfer.external_id
+        )
+        in_id = _insert_transfer_leg(
+            conn, auth, to_client_id, "transfer_in", transfer, transfer_id, None
+        )
+        write_audit(conn, auth, "transfer.create", "transfer", transfer_id, {
+            "from_client_ref": transfer.from_client_ref, "to_client_ref": transfer.to_client_ref,
+            "amount_minor": transfer.amount_minor, "currency": transfer.currency,
+            "occurred_at": transfer.occurred_at.isoformat(), "external_id": transfer.external_id,
+            "transfer_out_id": out_id, "transfer_in_id": in_id,
+        })
+    return (
+        transfer_id,
+        get_transaction(conn, auth.firm_id, out_id),
+        get_transaction(conn, auth.firm_id, in_id),
+    )
+
+
+def get_support_view(conn: sqlite3.Connection, firm_id: int, client_ref: str) -> dict:
+    """Minimal account view for support staff: current balances, how many transactions and
+    the date of the latest one. Deliberately no individual amounts and no external_ids."""
+    client_id = get_client_id(conn, firm_id, client_ref)
+    activity = conn.execute(
+        "SELECT COUNT(*) AS transaction_count, MAX(occurred_at) AS last_activity_date"
+        " FROM transactions WHERE firm_id = ? AND client_id = ?",
+        (firm_id, client_id),
+    ).fetchone()
+    balances = conn.execute(
+        "SELECT currency, SUM(amount_minor) AS balance_minor FROM transactions"
+        " WHERE firm_id = ? AND client_id = ? GROUP BY currency ORDER BY currency",
+        (firm_id, client_id),
+    ).fetchall()
+    return {
+        "balances": balances,
+        "transaction_count": activity["transaction_count"],
+        "last_activity_date": activity["last_activity_date"],
+    }

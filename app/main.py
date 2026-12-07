@@ -18,10 +18,12 @@ from app.db import get_db, get_db_path, init_db
 from app.errors import ApiError
 from app.ledger import (
     get_balances,
+    get_support_view,
     import_rows,
     list_client_transactions,
     monthly_summary,
     record_transaction,
+    record_transfer,
     reverse_transaction,
 )
 from app.money import from_minor
@@ -33,12 +35,17 @@ from app.schemas import (
     MonthSummary,
     ReverseRequest,
     SummaryOut,
+    SupportViewOut,
     TransactionOut,
+    TransferOut,
 )
 
 DbConnection = Annotated[sqlite3.Connection, Depends(get_db)]
 Writer = Annotated[AuthContext, Depends(require_role("writer"))]
+# Role decision: support may call ONLY /me and the support view. Transaction lists, balances
+# (incl. history via as_of / known_at), summaries and all writes are reader/writer or writer.
 Reader = Annotated[AuthContext, Depends(require_role("reader", "writer"))]
+AnyRole = Annotated[AuthContext, Depends(require_role("support", "reader", "writer"))]
 
 # Ids outside SQLite's 64-bit INTEGER range would raise OverflowError (a 500) in the driver.
 TransactionId = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -177,4 +184,33 @@ def client_summary(
         from_month=from_month,
         to_month=to_month,
         months=[MonthSummary.from_row(row) for row in rows],
+    )
+
+
+@app.post("/transfers", status_code=201)
+def create_transfer(
+    auth: Writer, conn: DbConnection, body: Annotated[dict[str, Any], Body()]
+) -> TransferOut:
+    """Move money between two clients of the caller's firm; both legs or neither."""
+    transfer_id, out_leg, in_leg = record_transfer(conn, auth, body)
+    return TransferOut(
+        transfer_id=transfer_id,
+        transfer_out=TransactionOut.from_row(out_leg),
+        transfer_in=TransactionOut.from_row(in_leg),
+    )
+
+
+@app.get("/clients/{client_ref}/support-view")
+def support_view(auth: AnyRole, conn: DbConnection, client_ref: str) -> SupportViewOut:
+    view = get_support_view(conn, auth.firm_id, client_ref)
+    return SupportViewOut(
+        client_ref=client_ref,
+        balances=[
+            CurrencyAmount(
+                currency=row["currency"], amount=from_minor(row["balance_minor"], row["currency"])
+            )
+            for row in view["balances"]
+        ],
+        transaction_count=view["transaction_count"],
+        last_activity_date=view["last_activity_date"],
     )

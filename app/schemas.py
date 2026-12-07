@@ -103,3 +103,19 @@ class SummaryOut(BaseModel):
     from_month: str = Field(serialization_alias="from")
     to_month: str = Field(serialization_alias="to")
     months: list[MonthSummary]
+
+
+class TransferOut(BaseModel):
+    transfer_id: str
+    transfer_out: TransactionOut
+    transfer_in: TransactionOut
+
+
+class SupportViewOut(BaseModel):
+    """Only what support needs to answer "is this account OK?". Adding a field here exposes it
+    to the support role, so keep it minimal."""
+
+    client_ref: str
+    balances: list[CurrencyAmount]
+    transaction_count: int
+    last_activity_date: str | None

@@ -105,3 +105,29 @@
 - New codes: `invalid_month:from|to`, `invalid_range`, `range_too_long`, `invalid_known_at`.
 - Not done: summary is per client and computed on read. A firm-wide dashboard would need a
   monthly rollup table updated inside the same write transaction.
+
+## Step 7: transfers, support view, concurrency
+- Transfer: one write_transaction for both legs + one audit row (action `transfer.create`,
+  entity_id = transfer_id uuid). external_id is UNIQUE per firm, so it is stored on the
+  transfer_out leg only; a re-sent transfer with the same external_id -> 409.
+- Decision: both clients must ALREADY exist (404 otherwise, same body as another firm's
+  client). A typo in to_client_ref must not silently create a new client and park money there.
+- Decision: reversing a single transfer leg is now blocked (422 `cannot_reverse_transfer_leg`);
+  correct a wrong transfer by posting the opposite transfer. Alternative (not built): reverse
+  both legs atomically.
+- Refactored `validate_row` so transfers reuse the currency/amount/date/external_id checks
+  (`_validate_money_fields`). New codes: `same_client`, `invalid_client_ref:<field>`.
+- Role decision: support may call only `/me` and `/clients/{ref}/support-view`. Everything
+  else (transaction list, balance incl. history, summary, all writes) is 403 for support
+  (one parametrized test covers all 8 endpoints). Support view shows current balances per
+  currency, transaction_count and last_activity_date (max occurred_at); no amounts, no ids.
+- Concurrency test: 10 threads x withdraw 20.00 from 100.00 -> exactly 5 x 201 and 5 x 422,
+  balance 0.00. Also a 20-transfer test in both directions: no negative balance, total kept.
+- Verified the test is meaningful with a mutation run on a scratch copy: with the
+  BEGIN IMMEDIATE lock removed (and a 20 ms sleep after the balance read), more than 5
+  withdrawals succeed and the test fails. With the lock, 30/30 runs passed.
+- Mistake caught: I first summed balances with float() in the concurrency test; switched to
+  Decimal. I also wrote a command that would have run `git checkout app/ledger.py` to undo the
+  mutation; the auto-mode safety check blocked it, because it would have discarded the
+  uncommitted step-7 code. Redid the mutation on a scratch copy instead.
+- Not done: soft-duplicate flag for transfers; pagination of the transaction list.
