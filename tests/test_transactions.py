@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -83,7 +83,7 @@ def test_invalid_row_is_rejected_with_code(client, headers_a_writer, overrides, 
 
 
 def test_future_date_is_rejected(client, headers_a_writer):
-    tomorrow = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+    tomorrow = (datetime.now(UTC).date() + timedelta(days=1)).isoformat()
 
     response = client.post(
         "/transactions", json=_deposit(occurred_at=tomorrow), headers=headers_a_writer

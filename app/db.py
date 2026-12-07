@@ -4,7 +4,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 DEFAULT_DB_PATH = "ledger.db"
 BUSY_TIMEOUT_MS = 5000
@@ -115,11 +115,11 @@ def get_db_path() -> str:
 def to_utc_iso(moment: datetime) -> str:
     """Fixed-width UTC timestamp (always 6 microsecond digits, always +00:00), so stored
     timestamps compare correctly as plain strings in SQL."""
-    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def utc_now_iso() -> str:
-    return to_utc_iso(datetime.now(timezone.utc))
+    return to_utc_iso(datetime.now(UTC))
 
 
 def get_connection(db_path: str) -> sqlite3.Connection:

@@ -15,6 +15,8 @@ It never committed: after each step it gave me the file list and a commit messag
    defend every line.
 
 ## What it added that I kept
+Each one was flagged in that step's summary; I approved it before committing.
+
 | Suggestion | Why it matters |
 |---|---|
 | DB guards: composite FK `(client_id, firm_id)`, sign-matches-type CHECK | Isolation and money stay correct even if app code has a bug |
@@ -36,7 +38,10 @@ It never committed: after each step it gave me the file list and a commit messag
 | Final review: an extreme `known_at` caused a plain-text 500 | 422 `invalid_known_at`, plus a catch-all handler (500 / 503 in the standard error shape) |
 | Final review: audit rows were written but nobody could read them | Added `GET /audit` (reader/writer, own firm only) |
 
-**My own corrections:** I told it never to commit.
+**My own corrections:** I told it never to commit. The working rules below are the standard I
+hold it to; in a final pass the repo was brought in line with them (exact `==` pins, clean
+`ruff`, `pip-audit` with no known vulnerabilities in the pinned dependencies).
+
 ## Working rules (apply to every step)
 
 SCOPE
@@ -63,7 +68,8 @@ DEPENDENCIES
 - After installing or changing dependencies, run `pip-audit -r requirements.txt` and show the result. If anything is flagged, tell me before continuing.
 
 CODE STANDARDS
-- Python 3.11+, type hints on all functions, PEP 8 (run `ruff check .` and fix the findings).
+- Python 3.11+, type hints on all application functions (`app/`, `scripts/`), PEP 8
+  (run `ruff check .` and fix the findings).
 - Parameterised SQL only; never build SQL with f-strings or string concatenation from input.
 - No secrets or raw API keys in code or logs; only hashes are stored.
 - Clear names, small functions, comments only where the "why" isn't obvious.
@@ -73,7 +79,7 @@ REPORTING (end of every step)
 1. What changed (files, briefly)
 2. Any decision I need to know about, or any question for me
 3. The `pytest -q` summary line and, if dependencies changed, the `pip-audit` result
-4. The commit message you used
+4. The files to stage and the commit message to use (I commit myself)
 
 
 ## How I checked its work

@@ -9,7 +9,7 @@ import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 from app.auth import AuthContext
 from app.db import to_utc_iso, utc_now_iso, write_transaction
@@ -134,7 +134,7 @@ def _parse_occurred_at(raw: object) -> tuple[date | None, str | None]:
         occurred_at = date.fromisoformat(raw)
     except ValueError:  # e.g. 2026-02-30
         return None, "invalid_date"
-    if occurred_at > datetime.now(timezone.utc).date():
+    if occurred_at > datetime.now(UTC).date():
         return None, "future_date"
     return occurred_at, None
 

@@ -127,10 +127,9 @@ def test_write_transaction_commits_on_success(db):
 
 
 def test_write_transaction_rolls_back_on_error(db):
-    with pytest.raises(RuntimeError):
-        with write_transaction(db):
-            _insert_firm(db, "Rolled Back Firm")
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), write_transaction(db):
+        _insert_firm(db, "Rolled Back Firm")
+        raise RuntimeError("boom")
 
     assert db.execute("SELECT COUNT(*) FROM firms").fetchone()[0] == 0
     assert not db.in_transaction

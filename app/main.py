@@ -3,7 +3,7 @@
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from http import HTTPStatus
 from typing import Annotated, Any
 
@@ -168,7 +168,7 @@ def client_balance(
     known_at: datetime | None = None,
 ) -> BalanceOut:
     """Balance per currency as of a date (default: today, UTC). Currencies are never summed."""
-    as_of = as_of or datetime.now(timezone.utc).date()
+    as_of = as_of or datetime.now(UTC).date()
     rows = get_balances(conn, auth.firm_id, client_ref, as_of, known_at)
     return BalanceOut(
         client_ref=client_ref,
